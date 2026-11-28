@@ -123,6 +123,48 @@ jobs:
           else
             echo 'LOG_72H analytics_workspace_unavailable'
           fi
+      - name: Safely inspect Grader latest and ready revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          rg=rg-coderats-migration-c26m0911
+          app=ca-cdmstd-grader-c26m0911
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          az containerapp show -g "$rg" -n "$app" -o json >"$dir/app.json" 2>"$dir/azerr"
+          az containerapp revision list -g "$rg" -n "$app" -o json >"$dir/revisions.json" 2>"$dir/azerr"
+          az containerapp secret list -g "$rg" -n "$app" --query '[].name' -o tsv >"$dir/secret-names" 2>"$dir/azerr"
+          python3 - "$dir/app.json" "$dir/revisions.json" "$dir/secret-names" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1],encoding="utf8")).get('properties',{})
+          revisions=json.load(open(sys.argv[2],encoding="utf8"))
+          names=set(open(sys.argv[3],encoding="utf8").read().splitlines())
+          latest=p.get('latestRevisionName')
+          ready=p.get('latestReadyRevisionName')
+          print('REVISION_STATE latest_equals_ready:',bool(latest and latest==ready))
+          print('REVISION_STATE latest_exists:',bool(latest))
+          print('REVISION_STATE ready_exists:',bool(ready))
+          print('SECRET_STATE expected_name_exists:',any(x in names for x in ('openai-api-key','openai-key','openaiapikey')))
+          cs=(p.get('template') or {}).get('containers') or []
+          env={e.get('name'):e for c in cs for e in c.get('env',[])}
+          value=env.get('OPENAI_API_KEY') or {}
+          print('APP_TEMPLATE has_openai_secretref:',bool(value.get('secretRef')))
+          print('APP_TEMPLATE linked_secret_exists:',bool(value.get('secretRef') in names))
+          for rev in sorted(revisions,key=lambda x:str((x.get('properties') or {}).get('createdTime','')),reverse=True)[:5]:
+              rp=rev.get('properties') or {}
+              name=rev.get('name')
+              revcs=(rp.get('template') or {}).get('containers') or []
+              rev_env={e.get('name'):e for c in revcs for e in c.get('env',[])}
+              linked=rev_env.get('OPENAI_API_KEY') or {}
+              # Revision names/status flags only, never print configuration or secret values.
+              print('REVISION', 'latest' if name==latest else ('ready' if name==ready else 'older'),
+                    'health=',str(rp.get('healthState') or 'unknown')[:40],
+                    'provisioning=',str(rp.get('provisioningState') or 'unknown')[:40],
+                    'running=',str(rp.get('runningState') or 'unknown')[:40],
+                    'active=',bool(rp.get('active')),
+                    'has_openai_secretref=',bool(linked.get('secretRef')),
+                    'secretref_matches_existing=',bool(linked.get('secretRef') in names))
+          PY
       - name: Revoke Azure CLI session
         if: always()
         run: az logout || true

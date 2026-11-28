@@ -1,3 +1,4 @@
+# Read-only recheck: distinguish model-template propagation from ready revision state.
 # Read-only production investigation; never print tokens, secret names/values or raw application logs.
 name: Diagnose official Grader AI configuration (read-only)
 on:

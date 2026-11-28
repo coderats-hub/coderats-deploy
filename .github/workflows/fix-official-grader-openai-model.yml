@@ -1,0 +1,135 @@
+# One-off authorized fix of the official Grader model identifier.
+# Only OPENAI_MODEL changes: preserve image, OpenAI secret reference, other env, API and Web.
+name: Fix official Grader OpenAI model id
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fix-official-grader-openai-model.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: coderats-grader-dev-release
+  cancel-in-progress: false
+jobs:
+  configure-model:
+    if: >-
+      github.repository == 'coderats-hub/coderats-deploy' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.head_commit.message == 'ci(migration): configure grader openai model')
+    runs-on: ubuntu-latest
+    environment: migration-target
+    timeout-minutes: 30
+    steps:
+      - name: Login to official Azure subscription (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Set documented OpenAI model on a fresh Grader revision
+        shell: bash
+        env:
+          EXPECTED_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+          rg=rg-coderats-migration-c26m0911
+          app=ca-cdmstd-grader-c26m0911
+          registry=crcoderatsmigc26m0911.azurecr.io
+          model=gpt-6-luna
+          if [[ "$EXPECTED_SUBSCRIPTION" != "da3650a9-e291-43f1-ae4b-9dcc8ff84239" ||
+                "$(az account show --query id -o tsv)" != "$EXPECTED_SUBSCRIPTION" ]]; then
+            echo "::error::Refusing unexpected Azure subscription"; exit 1
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          if ! az containerapp show -g "$rg" -n "$app" -o json >"$tmp/before.json" 2>"$tmp/error"; then
+            echo "::error::Unable to inspect official Grader"; exit 1
+          fi
+          if ! az containerapp secret list -g "$rg" -n "$app" --query "[].name" -o tsv >"$tmp/secret-names" 2>"$tmp/error"; then
+            echo "::error::Unable to verify secret names"; exit 1
+          fi
+          python3 - "$tmp/before.json" "$tmp/secret-names" "$app" "$registry" <<'PY'
+          import json,sys
+          data=json.load(open(sys.argv[1],encoding="utf-8"))
+          names=set(open(sys.argv[2],encoding="utf-8").read().splitlines())
+          p=data.get("properties") or {}
+          template=p.get("template") or {}
+          cfg=p.get("configuration") or {}
+          cs=template.get("containers") or []
+          image=str(cs[0].get("image","")) if len(cs)==1 else ""
+          env={e["name"]:e for e in cs[0].get("env",[])} if len(cs)==1 else {}
+          secretref=env.get("OPENAI_API_KEY",{}).get("secretRef")
+          checks=[
+              data.get("name")==sys.argv[3],
+              cfg.get("ingress",{}).get("external") is False,
+              str(cfg.get("activeRevisionsMode","")).lower()=="single",
+              image.startswith(sys.argv[4]+"/api-grader-coderats:") or image.startswith(sys.argv[4]+"/api-grader-coderats@sha256:"),
+              bool(p.get("latestReadyRevisionName")),
+              p.get("latestReadyRevisionName")==p.get("latestRevisionName"),
+              bool(secretref) and secretref in names,
+          ]
+          if not all(checks):
+              print("::error::Official Grader safety, readiness or secret-binding preflight failed")
+              sys.exit(1)
+          print("PREFLIGHT official Grader ready; existing OpenAI secret bound; current image preserved")
+          PY
+          before="$(az containerapp show -g "$rg" -n "$app" --query properties.latestReadyRevisionName -o tsv)"
+          # Azure revision-copy changes only the one allowlisted environment variable.
+          if ! az containerapp revision copy -g "$rg" -n "$app" \
+              --from-revision "$before" \
+              --set-env-vars "OPENAI_MODEL=$model" \
+              --revision-suffix "model-$GITHUB_RUN_ID" \
+              --only-show-errors -o none >"$tmp/copy.out" 2>"$tmp/error"; then
+            echo "::error::Could not create Grader model-fix revision; private CLI output suppressed"
+            exit 1
+          fi
+          ready=""
+          for i in $(seq 1 105); do
+            if ! az containerapp show -g "$rg" -n "$app" -o json >"$tmp/after.json" 2>"$tmp/error"; then
+              sleep 10
+              continue
+            fi
+            if python3 - "$tmp/before.json" "$tmp/after.json" "$model" <<'PY'
+          import json,sys
+          before=json.load(open(sys.argv[1],encoding="utf-8"))["properties"]
+          after=json.load(open(sys.argv[2],encoding="utf-8"))["properties"]
+          bcs=before["template"]["containers"]
+          acs=after["template"]["containers"]
+          b=bcs[0];a=acs[0]
+          benv={x["name"]:x for x in b.get("env",[])}
+          aenv={x["name"]:x for x in a.get("env",[])}
+          checks=[
+              after.get("latestRevisionName")!=before.get("latestRevisionName"),
+              after.get("latestRevisionName")==after.get("latestReadyRevisionName"),
+              len(bcs)==len(acs)==1,
+              b.get("image")==a.get("image"),
+              aenv.get("OPENAI_MODEL",{}).get("value")==sys.argv[3],
+              aenv.get("OPENAI_API_KEY")==benv.get("OPENAI_API_KEY"),
+              all(aenv.get(k)==v for k,v in benv.items() if k!="OPENAI_MODEL"),
+          ]
+          sys.exit(0 if all(checks) else 1)
+          PY
+            then
+              ready="$(az containerapp show -g "$rg" -n "$app" --query properties.latestReadyRevisionName -o tsv)"
+              break
+            fi
+            sleep 10
+          done
+          if [[ -z "$ready" ]]; then
+            echo "::error::Grader revision did not become ready with the documented model, unchanged image/secret and preserved configuration"
+            exit 1
+          fi
+          {
+            echo "Grader OpenAI model: gpt-6-luna"
+            echo "Revision: $ready"
+            echo "Current image, OPENAI_API_KEY secret reference and other environment variables preserved"
+            echo "Latest revision is ready; a fresh check-in is required to validate actual inference"
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Revoke Azure login
+        if: always()
+        shell: bash
+        run: az logout >/dev/null 2>&1 || true

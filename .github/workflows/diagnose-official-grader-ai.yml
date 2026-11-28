@@ -165,6 +165,54 @@ jobs:
                     'has_openai_secretref=',bool(linked.get('secretRef')),
                     'secretref_matches_existing=',bool(linked.get('secretRef') in names))
           PY
+      - name: Classify recent Grader provider failures without exposing logs or secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rg=rg-coderats-migration-c26m0911
+          app=ca-cdmstd-grader-c26m0911
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          if timeout 50s az containerapp logs show -g "$rg" -n "$app" \
+              --type console --tail 300 --format text >"$tmp/grader-console.log" 2>"$tmp/azerr"; then
+            echo 'CONSOLE_LOG access=available'
+            python3 - "$tmp/grader-console.log" <<'PY'
+          import re,sys,collections
+          text=open(sys.argv[1],encoding="utf-8",errors="replace").read()
+          types={'AuthenticationError','RateLimitError','PermissionDeniedError','NotFoundError',
+                 'BadRequestError','UnprocessableEntityError','APIConnectionError',
+                 'APITimeoutError','InternalServerError','APIStatusError',
+                 'ValidationError','ValueError','APIResponseValidationError',
+                 'APIError','TimeoutError','ConnectionError'}
+          counts=collections.Counter()
+          for line in text.splitlines():
+              low=line.lower()
+              if 'ratings unavailable' in low:
+                  m=re.search(r'error_type=([A-Za-z]+Error)',line)
+                  kind=m.group(1) if m and m.group(1) in types else 'UnclassifiedError'
+                  counts['RATINGS_'+kind]+=1
+              elif 'ai feedback generation failed' in low:
+                  m=re.search(r'error_type=([A-Za-z]+Error)',line)
+                  kind=m.group(1) if m and m.group(1) in types else 'UnclassifiedError'
+                  status=re.search(r'status=(\d{3}|None)',line)
+                  code=status.group(1) if status else 'unknown'
+                  counts['AI_'+kind+'_HTTP_'+code]+=1
+              elif 'ai feedback skipped because openai_api_key is not configured' in low:
+                  counts['AI_KEY_NOT_CONFIGURED']+=1
+              elif 'ai feedback skipped because the submission context is unavailable' in low:
+                  counts['AI_MISSING_SUBMISSION_CONTEXT']+=1
+              elif 'ai feedback generated (' in low:
+                  counts['AI_GENERATION_SUCCESS']+=1
+              elif 'graded successfully.' in low:
+                  counts['TECHNICAL_GRADING_SUCCESS']+=1
+          print('CONSOLE_LOG lines_checked=',len(text.splitlines()))
+          print('CONSOLE_LOG provider_signals=',sum(v for k,v in counts.items() if k.startswith(('RATINGS_','AI_'))))
+          for key,val in sorted(counts.items()):
+              print('CONSOLE_SIGNAL',key,'count=',val)
+          PY
+          else
+            echo 'CONSOLE_LOG access=unavailable'
+          fi
       - name: Revoke Azure CLI session
         if: always()
         run: az logout || true

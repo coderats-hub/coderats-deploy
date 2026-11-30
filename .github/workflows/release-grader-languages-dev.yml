@@ -1,3 +1,4 @@
+# Authorized Grader release: validated source 124b2a3ebf44d00bf52dd040fbfe4bf7c0da3e01 (central CI 46518184541, Grader job passed). API and Web to follow after readiness.
 name: Release CodeRats Grader to official Azure
 
 on:

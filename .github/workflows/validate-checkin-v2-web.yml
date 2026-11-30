@@ -1,4 +1,4 @@
-# Validate the Web scrollbar UI change from an immutable private source SHA.
+# Validate the V2 grade ring and ratings color/size change at a reviewed Web SHA.
 # Test-only. No Azure login, production change, or deploy happens in this workflow.
 name: Validate Check-in V2 Web (central CI)
 on:
@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: coderats-hub/web-coderats-base
-          ref: 96f7988b434989add51bd8dae8879bf4e9709929
+          ref: 0c0b57851cc106418a5bbb694b2720d62caecd39
           token: ${{ steps.source-token.outputs.token }}
           persist-credentials: false
           path: app-src

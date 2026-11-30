@@ -1,0 +1,89 @@
+name: Diagnose CodeRats API internationalization (central CI)
+# Test-only: no Azure login, deployment or runtime changes.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/validate-i18n-api.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    if: github.repository == 'coderats-hub/coderats-deploy' && github.ref == 'refs/heads/main'
+    environment: migration-target
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Verify protected checkout configuration
+        env:
+          APP_ID: ${{ vars.CODERATS_DEPLOY_APP_ID }}
+          APP_KEY: ${{ secrets.CODERATS_DEPLOY_APP_PRIVATE_KEY }}
+        run: test -n "$APP_ID" && test -n "$APP_KEY"
+      - name: Issue read-only API token
+        id: token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.CODERATS_DEPLOY_APP_ID }}
+          private-key: ${{ secrets.CODERATS_DEPLOY_APP_PRIVATE_KEY }}
+          owner: coderats-hub
+          repositories: api-coderats-base
+          permission-contents: read
+      - name: Checkout validated API source
+        uses: actions/checkout@v4
+        with:
+          repository: coderats-hub/api-coderats-base
+          ref: 6a0ef61a1a1e26162a2d8a2415f4125f8f73ce25
+          token: ${{ steps.token.outputs.token }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: app-src
+      - name: Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Diagnose Maven wrapper then run complete verification
+        working-directory: app-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/api-i18n-diagnostic.log"
+          chmod +x mvnw
+          for stage in wrapper verify; do
+            case "$stage" in
+              wrapper) command=(./mvnw --version) ;;
+              verify) command=(./mvnw --batch-mode verify) ;;
+            esac
+            if ! "${command[@]}" >"$log" 2>&1; then
+              python3 - "$log" "$stage" <<'PY'
+          import pathlib, re, sys
+          data = pathlib.Path(sys.argv[1]).read_text(errors='replace').lower()
+          signatures = {
+              'DOWNLOAD_OR_TRANSFER': r'failed to download|could not transfer|wget:|curl:|download failed|unable to download',
+              'RATE_LIMIT': r'429|too many requests',
+              'HTTP_DENIED': r'403 forbidden|401 unauthorized',
+              'DNS': r'unknownhost|could not resolve|name resolution',
+              'TLS': r'pkix|sslhandshake|certificate verify|certificate problem',
+              'TIMEOUT': r'timed out|connection timeout',
+              'MISSING_WRAPPER': r'mavenwrappermain|maven-wrapper.jar|could not find or load main class',
+              'PERMISSION': r'permission denied|not executable',
+              'DISK': r'no space left',
+              'COMPILER': r'compilation error|compiler failure',
+              'TESTS': r'there are test failures|failures: [1-9]|errors: [1-9]',
+              'DOCKER': r'could not find a valid docker environment',
+              'DEPENDENCY_RESOLUTION': r'could not resolve dependencies|non-resolvable parent pom',
+              'MAVEN_GOAL': r'failed to execute goal',
+          }
+          categories = [k for k, v in signatures.items() if re.search(v, data)]
+          print('Sanitized API stage:', sys.argv[2], 'categories:', ','.join(categories) or 'UNCLASSIFIED')
+          PY
+              echo "::error::API validation failed at $stage"
+              exit 1
+            fi
+            echo "API validation passed: $stage"
+          done
+      - name: Cleanup private source and log
+        if: always()
+        run: |
+          rm -rf app-src
+          rm -f "$RUNNER_TEMP/api-i18n-diagnostic.log"

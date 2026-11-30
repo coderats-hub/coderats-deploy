@@ -1,0 +1,128 @@
+name: Validate CodeRats internationalization (central CI)
+# Validation only, pinned merged source. No Azure credentials, image push or deployment.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/validate-i18n-release.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    if: github.repository == 'coderats-hub/coderats-deploy' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: migration-target
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: web
+            repository: web-coderats-base
+            ref: d07f753d47397f226ced61675e17154a7fede95b
+          - service: api
+            repository: api-coderats-base
+            ref: 6a0ef61a1a1e26162a2d8a2415f4125f8f73ce25
+          - service: grader
+            repository: api-grader-coderats
+            ref: 124b2a3ebf44d00bf52dd040fbfe4bf7c0da3e01
+    steps:
+      - name: Confirm protected checkout configuration
+        env:
+          APP_ID: ${{ vars.CODERATS_DEPLOY_APP_ID }}
+          APP_KEY: ${{ secrets.CODERATS_DEPLOY_APP_PRIVATE_KEY }}
+        run: test -n "$APP_ID" && test -n "$APP_KEY"
+      - name: Issue read-only token
+        id: token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.CODERATS_DEPLOY_APP_ID }}
+          private-key: ${{ secrets.CODERATS_DEPLOY_APP_PRIVATE_KEY }}
+          owner: coderats-hub
+          repositories: ${{ matrix.repository }}
+          permission-contents: read
+      - name: Checkout exact merged source
+        uses: actions/checkout@v4
+        with:
+          repository: coderats-hub/${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          token: ${{ steps.token.outputs.token }}
+          persist-credentials: false
+          path: app-src
+      - name: Node 24
+        if: matrix.service == 'web'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Java 21
+        if: matrix.service == 'api'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Python 3.12
+        if: matrix.service == 'grader'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate private Web
+        if: matrix.service == 'web'
+        working-directory: app-src
+        env:
+          NEXT_PUBLIC_API_URL: https://coderats.club
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/i18n-private.log"
+          for stage in install test websocket types build; do
+            case "$stage" in
+              install) command=(npm ci --no-audit --no-fund) ;;
+              test) command=(npm test -- --reporter=json "--outputFile=$RUNNER_TEMP/i18n-tests.json") ;;
+              websocket) command=(npm run test:ws) ;;
+              types) command=(npx --no-install tsc --noEmit) ;;
+              build) command=(npm run build -- --webpack) ;;
+            esac
+            if ! "${command[@]}" >"$log" 2>&1; then
+              echo "::error::Private Web validation failed at stage: $stage"
+              exit 1
+            fi
+            echo "Passed stage: $stage"
+          done
+      - name: Validate private API
+        if: matrix.service == 'api'
+        working-directory: app-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x mvnw
+          if ! ./mvnw --batch-mode verify >"$RUNNER_TEMP/i18n-private.log" 2>&1; then
+            echo "::error::Private API Maven verify failed. Private output suppressed."
+            exit 1
+          fi
+          echo "Private API verification passed."
+      - name: Validate private Grader
+        if: matrix.service == 'grader'
+        working-directory: app-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/i18n-private.log"
+          if ! python -m pip install --disable-pip-version-check -r requirements.txt >"$log" 2>&1; then
+            echo "::error::Private Grader dependency install failed."
+            exit 1
+          fi
+          if ! python -m compileall -q web autograder sandbox_manager >"$log" 2>&1; then
+            echo "::error::Private Grader compilation failed."
+            exit 1
+          fi
+          if ! python -m pytest -q tests/unit/test_automatic_source_language.py tests/integration/test_language_validation_api.py tests/unit/test_translations.py tests/unit/test_spanish_translations.py tests/unit/services/test_ai_reporter.py >"$log" 2>&1; then
+            echo "::error::Private Grader language or translation tests failed."
+            exit 1
+          fi
+          echo "Private Grader language and translation checks passed."
+      - name: Cleanup private sources and logs
+        if: always()
+        shell: bash
+        run: |
+          rm -rf app-src
+          rm -f "$RUNNER_TEMP/i18n-private.log" "$RUNNER_TEMP/i18n-tests.json"

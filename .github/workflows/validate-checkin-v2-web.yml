@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: coderats-hub/web-coderats-base
-          ref: f370655a95cd81769f9df08d07f1197242ebbd13
+          ref: e597a01c6e7c536c3b87f4198a41a090f1bc8872
           token: ${{ steps.source-token.outputs.token }}
           persist-credentials: false
           path: app-src

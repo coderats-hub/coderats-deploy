@@ -1,4 +1,4 @@
-# Validate the V2 grade rings, responsive AI summary, and ratings spacing at a reviewed Web SHA.
+# Validate V2 responsive AI disclosure, score bands, ratings spacing, and corrected test fixtures at a reviewed Web SHA.
 # Test-only. No Azure login, production change, or deploy happens in this workflow.
 name: Validate Check-in V2 Web (central CI)
 on:
@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: coderats-hub/web-coderats-base
-          ref: e60bd61ae6bbb046b09c2d9997f0d580f7a3c920
+          ref: 386f00f20550da147d4f903980e0fe10383f3123
           token: ${{ steps.source-token.outputs.token }}
           persist-credentials: false
           path: app-src

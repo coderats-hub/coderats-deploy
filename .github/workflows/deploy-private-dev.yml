@@ -1,3 +1,4 @@
+# Authorized Web-only security and login release: frontend PRs #200 and #201; develop 96e1c8ae407001a52b3cc489e0a0a7bfcd23c850; post-merge validation 46783776272 succeeded. API/Grader unchanged.
 # Authorized Web i18n release: develop 109f3ec1b765608f6e6e30d8836eba147abd2439; identical tree validated in central run 46519716993; Grader 46520799759 and API 46521326726 succeeded.
 # Authorized API i18n release: develop 6a0ef61a1a1e26162a2d8a2415f4125f8f73ce25; central validation 46518184541 API job passed; additive V71; Grader release 46520799759 succeeded.
 # Authorized Web-only release: isolated AI summary height measurement; Web PR #197, develop dd3b009c9689734305c9eb95e442ff278d87f1eb; central validation 46488855144 passed on identical source tree. API/Grader unchanged.

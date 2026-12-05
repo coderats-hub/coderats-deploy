@@ -304,9 +304,7 @@ jobs:
           started=time.monotonic()
           pattern=rb'CR_AI_PROBE=(SUCCESS|INCOMPLETE|HTTP_[1-5][0-9]{2}_[a-z_]+|APITimeoutError|APIConnectionError|OpenAIError|ValueError|ValidationError|LOCAL_ERROR)'
           while time.monotonic()-started<55:
-              if not sent and (re.search(rb'successfully connected|(?:^|[\r\n])[^\r\n]{0,80}[#$] ?        if: always()
-        run: az logout || true
-,data,re.I) or time.monotonic()-started>12):
+              if not sent and (re.search(rb'successfully connected|(?:^|[\r\n])[^\r\n]{0,80}[#$] ?$',data,re.I) or time.monotonic()-started>12):
                   os.write(fd,line); sent=True
               if select.select([fd],[],[],0.5)[0]:
                   try:

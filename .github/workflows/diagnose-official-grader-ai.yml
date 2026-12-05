@@ -27,88 +27,194 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Distinguish quota from throttling inside the running Grader
+      - name: Check only allowlisted API/Grader configuration and summarized failure signals
+        env:
+          EXPECTED_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
         shell: bash
         run: |
           set -euo pipefail
-          az extension add --name containerapp --upgrade --yes --only-show-errors >/dev/null 2>&1 || true
-          python3 - <<'PY'
-          import base64,re,subprocess,os,select,pty,time
-          rg='rg-coderats-migration-c26m0911'
-          app='ca-cdmstd-grader-c26m0911'
-          root=['az','containerapp']
-          target=['-g',rg,'-n',app,'--only-show-errors']
-          def query(args,expr):
-              return subprocess.check_output(root+args+target+['--query',expr,'-o','tsv'],stderr=subprocess.DEVNULL,text=True,timeout=30).strip()
-          rev=query(['show'],'properties.latestReadyRevisionName')
-          assert re.fullmatch(app+r'--[a-z0-9-]+',rev)
-          container=query(['revision','show','--revision',rev],'properties.template.containers[0].name')
-          replica=query(['replica','list','--revision',rev],'[0].name')
-          assert all(re.fullmatch(r'[a-z0-9-]+',s) for s in (container,replica))
-          probe="""import re,os
-          from openai import OpenAI,APIStatusError
-          from pydantic import BaseModel
-          class Out(BaseModel):
-              label:str
-          try:
-              client=OpenAI(base_url="https://api.openai.com/v1",timeout=15,max_retries=0)
-              reply=client.responses.parse(model=os.environ["OPENAI_MODEL"],input="Set label to ok.",text_format=Out,reasoning={"effort":"low"},max_output_tokens=900,store=False)
-              print("CR_AI_PROBE="+("SUCCESS" if reply.output_parsed and reply.output_parsed.label.lower()=="ok" else "INCOMPLETE"),flush=True)
-          except APIStatusError as e:
-              body=e.body if isinstance(e.body,dict) else {}
-              body=body.get("error",body)
-              body=body if isinstance(body,dict) else {}
-              code=e.code or body.get("code")
-              error_type=e.type or body.get("type")
-              known={"insufficient_quota","rate_limit_exceeded","rate_limit_error","slow_down","billing_hard_limit_reached","billing_not_active","model_not_found","invalid_api_key","credit_balance_exhausted","organization_spend_limit_exceeded","project_spend_limit_exceeded","api_key_spend_limit_exceeded","organization_usage_limit_exceeded"}
-              kind=code if isinstance(code,str) and code in known else error_type if isinstance(error_type,str) and error_type in known else "other"
-              if kind=="other":
-                  description=str(body.get("message","")).lower()
-                  if any(x in description for x in ("credit balance","billing","spend limit","current quota")):
-                      kind="quota_or_billing"
-                  elif any(x in description for x in ("rate limit","per minute","too many requests","slow down")):
-                      kind="request_throttling"
-              print("CR_AI_PROBE=HTTP_"+str(e.status_code)+"_"+kind,flush=True)
-          except Exception as e:
-              kind=type(e).__name__
-              print("CR_AI_PROBE="+(kind if kind in {"APITimeoutError","APIConnectionError","OpenAIError","ValueError","ValidationError"} else "LOCAL_ERROR"),flush=True)
-          """
-          payload=base64.b64encode(probe.encode()).decode()
-          line=('python -u -c \'import base64;exec(base64.b64decode("'+payload+'"))\'; exit\r').encode()
-          pid, fd=pty.fork()
-          if pid==0:
-              argv=root+['exec']+target+['--revision',rev,'--replica',replica,'--container',container,'--command','/bin/sh']
-              os.execvp(argv[0],argv)
-          sent=False
-          data=b''
-          started=time.monotonic()
-          pattern=rb'CR_AI_PROBE=(SUCCESS|INCOMPLETE|HTTP_[1-5][0-9]{2}_[a-z_]+|APITimeoutError|APIConnectionError|OpenAIError|ValueError|ValidationError|LOCAL_ERROR)'
-          while time.monotonic()-started<55:
-              if not sent and (re.search(rb'successfully connected|(?:^|[\r\n])[^\r\n]{0,80}[#$] ?$',data,re.I) or time.monotonic()-started>12):
-                  os.write(fd,line); sent=True
-              if select.select([fd],[],[],0.5)[0]:
-                  try:
-                      part=os.read(fd,4096)
-                  except OSError:
-                      break
-                  if not part:
-                      break
-                  data=(data+part)[-65536:]
-                  match=re.search(pattern,data)
-                  if match:
-                      print("PROVIDER_PROBE",match.group(1).decode())
-                      break
-          else:
-              print("PROVIDER_PROBE TIMEOUT")
-          if not re.search(pattern,data):
-              categories={'auth':rb'authorizationfailed|forbidden|unauthorized','network':rb'websocket|handshake|connection','command':rb'unrecognized|not found'}
-              print("PROVIDER_PROBE NO_RESULT",next((k for k,v in categories.items() if re.search(v,data,re.I)),"other"))
-          os.close(fd)
-          try:
-              os.kill(pid,15)
-          except ProcessLookupError:
-              pass
+          rg=rg-coderats-migration-c26m0911
+          api=ca-cdmstd-api-c26m0911
+          grader=ca-cdmstd-grader-c26m0911
+          if [[ "$(az account show --query id -o tsv)" != "$EXPECTED_SUBSCRIPTION" ]]; then
+            echo "::error::Official Azure subscription mismatch"; exit 1
+          fi
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          az containerapp show -g "$rg" -n "$api" -o json > "$dir/api.json"
+          az containerapp show -g "$rg" -n "$grader" -o json > "$dir/grader.json"
+          python3 - "$dir/api.json" "$dir/grader.json" <<'PY'
+          import json, re, sys
+          sources = [('api',sys.argv[1],('GRADER_API_URL','GRADER_SERVICE_TOKEN','GRADER_POLLING_ENABLED')),
+                     ('grader',sys.argv[2],('OPENAI_API_KEY','OPENAI_MODEL','AUTOGRADER_INTEGRATION_TOKEN'))]
+          for role,path,needed in sources:
+              data=json.load(open(path))
+              props=data.get('properties') or {}
+              latest=props.get('latestRevisionName')
+              ready=props.get('latestReadyRevisionName')
+              print('RUNTIME',role,'revision_ready=',bool(latest and latest==ready))
+              containers=((props.get('template') or {}).get('containers') or [])
+              env={e.get('name'):e for c in containers for e in c.get('env',[])}
+              for key in needed:
+                  field=env.get(key)
+                  if not field:
+                      status='MISSING'
+                  elif field.get('secretRef'):
+                      status='DECLARED_SECRET_REF'
+                  elif field.get('value') is not None:
+                      status='NONEMPTY_VALUE' if str(field.get('value')).strip() else 'EMPTY_VALUE'
+                  else:
+                      status='DECLARED_UNKNOWN'
+                  print('RUNTIME',role,key,status)
+                  if key=='OPENAI_MODEL' and field and 'value' in field:
+                      model=str(field['value'])
+                      if re.fullmatch(r'[A-Za-z0-9_.-]{3,60}',model):
+                          print('RUNTIME grader OPENAI_MODEL_NAME', model)
+                      else:
+                          print('RUNTIME grader OPENAI_MODEL_NAME INVALID_FORMAT')
+              if role=='grader' and 'OPENAI_MODEL' not in env:
+                  print('RUNTIME grader OPENAI_MODEL_NAME CODE_DEFAULT_gpt-6-luna')
           PY
+          cae="$(az containerapp show -g "$rg" -n "$grader" --query properties.environmentId -o tsv)"
+          ws="$(az containerapp env show --ids "$cae" --query properties.appLogsConfiguration.logAnalyticsConfiguration.customerId -o tsv 2>/dev/null || true)"
+          if [[ "$ws" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            cat > "$dir/query.kql" <<'KQL'
+          union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
+          | where TimeGenerated > ago(3d)
+          | extend App=tostring(column_ifexists('ContainerAppName_s',column_ifexists('ContainerAppName','')))
+          | where App in ('ca-cdmstd-api-c26m0911','ca-cdmstd-grader-c26m0911')
+          | extend Msg=tolower(tostring(column_ifexists('Log_s',column_ifexists('Log',''))))
+          | extend Kind=case(
+              Msg contains 'ratings unavailable','RATINGS_PROVIDER_ERROR',
+              Msg contains 'ai feedback skipped because openai_api_key is not configured','AI_KEY_MISSING',
+              Msg contains 'ai feedback generation failed','AI_FEEDBACK_PROVIDER_ERROR',
+              Msg contains 'grader is unavailable','API_GRADER_UNAVAILABLE',
+              Msg contains '[grader]' and Msg contains 'failed','API_GRADER_HTTP_FAILURE',
+              Msg contains 'error grading submission','GRADER_PIPELINE_FAILURE',
+              'OTHER')
+          | where Kind != 'OTHER'
+          | summarize Events=count() by App,Kind
+          KQL
+            if az monitor log-analytics query -w "$ws" --analytics-query "$(cat "$dir/query.kql")" -o json > "$dir/signals.json" 2>"$dir/log-error"; then
+              python3 - "$dir/signals.json" <<'PY'
+          import json,sys
+          try:
+              root=json.load(open(sys.argv[1]))
+              rows=root if isinstance(root,list) else root.get('tables',[])
+              if isinstance(rows,list) and rows and isinstance(rows[0],dict) and 'rows' in rows[0]:
+                  cols=[c['name'] for c in rows[0].get('columns',[])]
+                  rows=[dict(zip(cols,r)) for r in rows[0].get('rows',[])]
+              total=0
+              for row in rows:
+                  if not isinstance(row,dict): continue
+                  app=str(row.get('App',''))
+                  kind=str(row.get('Kind',''))
+                  count=row.get('Events',0)
+                  if app not in ('ca-cdmstd-api-c26m0911','ca-cdmstd-grader-c26m0911'): continue
+                  if kind not in ('RATINGS_PROVIDER_ERROR','AI_KEY_MISSING','AI_FEEDBACK_PROVIDER_ERROR','API_GRADER_UNAVAILABLE','API_GRADER_HTTP_FAILURE','GRADER_PIPELINE_FAILURE'): continue
+                  if not isinstance(count,(int,float)) or count<0: continue
+                  print('LOG_72H', 'api' if 'api' in app else 'grader',kind,'events',int(count))
+                  total+=int(count)
+              print('LOG_72H classified_events',total)
+          except (OSError,ValueError,KeyError,TypeError):
+              print('LOG_72H unreadable_response')
+          PY
+            else
+              echo 'LOG_72H query_unavailable'
+            fi
+          else
+            echo 'LOG_72H analytics_workspace_unavailable'
+          fi
+      - name: Safely inspect Grader latest and ready revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          rg=rg-coderats-migration-c26m0911
+          app=ca-cdmstd-grader-c26m0911
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          az containerapp show -g "$rg" -n "$app" -o json >"$dir/app.json" 2>"$dir/azerr"
+          az containerapp revision list -g "$rg" -n "$app" -o json >"$dir/revisions.json" 2>"$dir/azerr"
+          az containerapp secret list -g "$rg" -n "$app" --query '[].name' -o tsv >"$dir/secret-names" 2>"$dir/azerr"
+          python3 - "$dir/app.json" "$dir/revisions.json" "$dir/secret-names" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1],encoding="utf8")).get('properties',{})
+          revisions=json.load(open(sys.argv[2],encoding="utf8"))
+          names=set(open(sys.argv[3],encoding="utf8").read().splitlines())
+          latest=p.get('latestRevisionName')
+          ready=p.get('latestReadyRevisionName')
+          print('REVISION_STATE latest_equals_ready:',bool(latest and latest==ready))
+          print('REVISION_STATE latest_exists:',bool(latest))
+          print('REVISION_STATE ready_exists:',bool(ready))
+          print('SECRET_STATE expected_name_exists:',any(x in names for x in ('openai-api-key','openai-key','openaiapikey')))
+          cs=(p.get('template') or {}).get('containers') or []
+          env={e.get('name'):e for c in cs for e in c.get('env',[])}
+          value=env.get('OPENAI_API_KEY') or {}
+          print('APP_TEMPLATE has_openai_secretref:',bool(value.get('secretRef')))
+          print('APP_TEMPLATE linked_secret_exists:',bool(value.get('secretRef') in names))
+          for rev in sorted(revisions,key=lambda x:str((x.get('properties') or {}).get('createdTime','')),reverse=True)[:5]:
+              rp=rev.get('properties') or {}
+              name=rev.get('name')
+              revcs=(rp.get('template') or {}).get('containers') or []
+              rev_env={e.get('name'):e for c in revcs for e in c.get('env',[])}
+              linked=rev_env.get('OPENAI_API_KEY') or {}
+              # Revision names/status flags only, never print configuration or secret values.
+              print('REVISION', 'latest' if name==latest else ('ready' if name==ready else 'older'),
+                    'health=',str(rp.get('healthState') or 'unknown')[:40],
+                    'provisioning=',str(rp.get('provisioningState') or 'unknown')[:40],
+                    'running=',str(rp.get('runningState') or 'unknown')[:40],
+                    'active=',bool(rp.get('active')),
+                    'has_openai_secretref=',bool(linked.get('secretRef')),
+                    'secretref_matches_existing=',bool(linked.get('secretRef') in names))
+          PY
+      - name: Classify recent Grader provider failures without exposing logs or secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rg=rg-coderats-migration-c26m0911
+          app=ca-cdmstd-grader-c26m0911
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          if timeout 50s az containerapp logs show -g "$rg" -n "$app" \
+              --type console --tail 300 --format text >"$tmp/grader-console.log" 2>"$tmp/azerr"; then
+            echo 'CONSOLE_LOG access=available'
+            python3 - "$tmp/grader-console.log" <<'PY'
+          import re,sys,collections
+          text=open(sys.argv[1],encoding="utf-8",errors="replace").read()
+          types={'AuthenticationError','RateLimitError','PermissionDeniedError','NotFoundError',
+                 'BadRequestError','UnprocessableEntityError','APIConnectionError',
+                 'APITimeoutError','InternalServerError','APIStatusError',
+                 'ValidationError','ValueError','APIResponseValidationError',
+                 'APIError','TimeoutError','ConnectionError'}
+          counts=collections.Counter()
+          for line in text.splitlines():
+              low=line.lower()
+              if 'ratings unavailable' in low:
+                  m=re.search(r'error_type=([A-Za-z]+Error)',line)
+                  kind=m.group(1) if m and m.group(1) in types else 'UnclassifiedError'
+                  counts['RATINGS_'+kind]+=1
+              elif 'ai feedback generation failed' in low:
+                  m=re.search(r'error_type=([A-Za-z]+Error)',line)
+                  kind=m.group(1) if m and m.group(1) in types else 'UnclassifiedError'
+                  status=re.search(r'status=(\d{3}|None)',line)
+                  code=status.group(1) if status else 'unknown'
+                  counts['AI_'+kind+'_HTTP_'+code]+=1
+              elif 'ai feedback skipped because openai_api_key is not configured' in low:
+                  counts['AI_KEY_NOT_CONFIGURED']+=1
+              elif 'ai feedback skipped because the submission context is unavailable' in low:
+                  counts['AI_MISSING_SUBMISSION_CONTEXT']+=1
+              elif 'ai feedback generated (' in low:
+                  counts['AI_GENERATION_SUCCESS']+=1
+              elif 'graded successfully.' in low:
+                  counts['TECHNICAL_GRADING_SUCCESS']+=1
+          print('CONSOLE_LOG lines_checked=',len(text.splitlines()))
+          print('CONSOLE_LOG provider_signals=',sum(v for k,v in counts.items() if k.startswith(('RATINGS_','AI_'))))
+          for key,val in sorted(counts.items()):
+              print('CONSOLE_SIGNAL',key,'count=',val)
+          PY
+          else
+            echo 'CONSOLE_LOG access=unavailable'
+          fi
       - name: Revoke Azure CLI session
         if: always()
         run: az logout || true

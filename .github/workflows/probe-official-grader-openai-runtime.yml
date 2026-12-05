@@ -84,21 +84,42 @@ jobs:
               print(f"INFERENCE_PROBE_HTTP_{e.status_code}")
           except Exception:
               print("INFERENCE_PROBE_RUNTIME_ERROR")
+          try:
+              from pydantic import BaseModel
+              class ProbeResponse(BaseModel):
+                  label: str
+              structured=client.responses.parse(model=model,input="Return label 'ok'.",
+                  text_format=ProbeResponse,reasoning={"effort":"low"},max_output_tokens=900,store=False)
+              print("STRUCTURED_PROBE_OK" if structured.output_parsed is not None else "STRUCTURED_PROBE_INCOMPLETE")
+          except APIStatusError as e:
+              print(f"STRUCTURED_PROBE_HTTP_{e.status_code}")
+          except Exception:
+              print("STRUCTURED_PROBE_RUNTIME_ERROR")
           PY
           encoded="$(base64 -w0 "$dir/probe.py")"
-          # Azure exec runs inside the active Grader. The SDK reads its env key in
-          # situ; the GitHub runner never receives the credential.
-          if timeout 70s az containerapp exec -g "$rg" -n "$app" --revision "$revision" \
-            --command "python -c 'import base64;exec(base64.b64decode(\"$encoded\"))'" \
-            >"$dir/remote.out" 2>"$dir/remote.err"; then
-            echo 'REMOTE_EXEC status=completed'
-          else
-            echo 'REMOTE_EXEC status=unavailable'
-          fi
-          python3 - "$dir/remote.out" <<'PY'
+          # Use a local PTY for the Azure CLI's terminal-backed exec session.
+          remote="python -c 'import base64;exec(base64.b64decode(\"$encoded\"))'"
+          printf -v cli '%q ' az containerapp exec -g "$rg" -n "$app" --revision "$revision" --command "$remote"
+          set +e
+          timeout 65s script -qefc "$cli" /dev/null </dev/null >"$dir/remote.out" 2>"$dir/remote.err"
+          rc=$?
+          set -e
+          python3 - "$dir/remote.out" "$dir/remote.err" "$rc" <<'PY'
           import re,sys
           data=open(sys.argv[1],encoding="utf8",errors="replace").read()
-          for prefix in ("MODEL_PROBE","INFERENCE_PROBE"):
+          err=open(sys.argv[2],encoding="utf8",errors="replace").read()
+          clean=(data+"\n"+err).lower()
+          flags=[
+              ("ACCESS_DENIED", r"authorizationfailed|forbidden|does not have authorization|status code[: ]+403"),
+              ("REMOTE_UNAUTHORIZED", r"unauthorized|status code[: ]+401"),
+              ("TTY_ERROR", r"inappropriate ioctl|not a tty|terminal size|bad file descriptor"),
+              ("NETWORK_ERROR", r"connection reset|websocket|handshake|timed out|network"),
+              ("BAD_COMMAND", r"unrecognized arguments|invalid command|not found"),
+          ]
+          label=next((name for name,pattern in flags if re.search(pattern,clean)), "UNCLASSIFIED")
+          if int(sys.argv[3])==124: label="TIMEOUT"
+          print("REMOTE_TRANSPORT", "OK" if int(sys.argv[3])==0 else label, "exit", int(sys.argv[3]))
+          for prefix in ("MODEL_PROBE","INFERENCE_PROBE","STRUCTURED_PROBE"):
             matches=re.findall(r'\b'+prefix+r'_(?:ACCESS_OK|OK|DIFFERENT|INCOMPLETE|RUNTIME_ERROR|HTTP_\d{3})\b',data)
             # Never print raw remote console or errors (may contain secrets/data).
             print(prefix,'result=',matches[-1] if matches else 'NOT_OBSERVED')

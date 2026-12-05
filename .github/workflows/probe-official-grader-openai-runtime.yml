@@ -64,6 +64,7 @@ jobs:
           revision="$(az containerapp show -g "$rg" -n "$app" --query properties.latestReadyRevisionName -o tsv)"
           cat >"$dir/probe.py" <<'PY'
           import os
+          print("PROBE_STARTED", flush=True)
           from openai import OpenAI, APIStatusError
           model = os.environ.get("OPENAI_MODEL", "")
           try:
@@ -98,10 +99,10 @@ jobs:
           PY
           encoded="$(base64 -w0 "$dir/probe.py")"
           # Use a local PTY for the Azure CLI's terminal-backed exec session.
-          remote="python -c 'import base64;exec(base64.b64decode(\"$encoded\"))'"
+          remote="python -u -c 'import base64;exec(base64.b64decode(\"$encoded\"))'"
           printf -v cli '%q ' az containerapp exec -g "$rg" -n "$app" --revision "$revision" --command "$remote"
           set +e
-          timeout 65s script -qefc "$cli" /dev/null </dev/null >"$dir/remote.out" 2>"$dir/remote.err"
+          timeout 65s script -qefc "$cli" /dev/null < <(sleep 35) >"$dir/remote.out" 2>"$dir/remote.err"
           rc=$?
           set -e
           python3 - "$dir/remote.out" "$dir/remote.err" "$rc" <<'PY'
@@ -119,6 +120,7 @@ jobs:
           label=next((name for name,pattern in flags if re.search(pattern,clean)), "UNCLASSIFIED")
           if int(sys.argv[3])==124: label="TIMEOUT"
           print("REMOTE_TRANSPORT", "OK" if int(sys.argv[3])==0 else label, "exit", int(sys.argv[3]))
+          print("REMOTE_PYTHON", "STARTED" if re.search(r"\bPROBE_STARTED\b",data) else "NOT_OBSERVED")
           for prefix in ("MODEL_PROBE","INFERENCE_PROBE","STRUCTURED_PROBE"):
             matches=re.findall(r'\b'+prefix+r'_(?:ACCESS_OK|OK|DIFFERENT|INCOMPLETE|RUNTIME_ERROR|HTTP_\d{3})\b',data)
             # Never print raw remote console or errors (may contain secrets/data).

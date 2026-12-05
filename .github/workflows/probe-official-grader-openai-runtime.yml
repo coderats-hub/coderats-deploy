@@ -1,3 +1,4 @@
+# Bounded synthetic provider check for the December 5 incident.
 # One-off bounded, privacy-safe OpenAI API smoke from the active official Grader.
 # The key is read ONLY inside the running Grader process and never copied into Actions.
 name: Probe official Grader OpenAI runtime

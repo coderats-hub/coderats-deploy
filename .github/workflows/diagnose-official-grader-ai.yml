@@ -215,6 +215,50 @@ jobs:
           else
             echo 'CONSOLE_LOG access=unavailable'
           fi
+      - name: Read sanitized signals from each ready replica
+        shell: bash
+        run: |
+          set -euo pipefail
+          rg=rg-coderats-migration-c26m0911
+          app=ca-cdmstd-grader-c26m0911
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          az extension add --name containerapp --upgrade --yes --only-show-errors > "$tmp/extension" 2>&1 || true
+          rev="$(az containerapp show -g "$rg" -n "$app" --query properties.latestReadyRevisionName -o tsv)"
+          [[ "$rev" == "$app"--* ]]
+          container="$(az containerapp revision show -g "$rg" -n "$app" --revision "$rev" --query 'properties.template.containers[0].name' -o tsv)"
+          [[ "$container" =~ ^[a-z0-9-]+$ ]]
+          az containerapp replica list -g "$rg" -n "$app" --revision "$rev" --query '[0:4].name' -o tsv > "$tmp/replicas"
+          echo "READY_REPLICAS $(wc -l < "$tmp/replicas")"
+          while IFS= read -r replica; do
+            [[ "$replica" =~ ^[a-z0-9-]+$ ]] || continue
+            set +e
+            timeout 30s env PYTHONUNBUFFERED=1 az containerapp logs show -g "$rg" -n "$app" --type console --tail 300 \
+              --format json --revision "$rev" --replica "$replica" --container "$container" > "$tmp/log" 2>"$tmp/err"
+            rc=$?
+            set -e
+            python3 - "$tmp/log" "$tmp/err" "$rc" <<'PY'
+          import re,sys,collections
+          data=open(sys.argv[1],encoding='utf8',errors='replace').read()
+          err=open(sys.argv[2],encoding='utf8',errors='replace').read()
+          problems={'AUTHORIZATION':r'forbidden|authorizationfailed|does not have authorization',
+                    'REPLICA':r'no replica|replica.+not found','CONNECTION':r'connection|websocket|handshake',
+                    'ARGUMENT':r'unrecognized arguments|invalid choice'}
+          print('STREAM_EXIT',int(sys.argv[3]),next((k for k,v in problems.items() if re.search(v,err,re.I)), 'OTHER'))
+          events=collections.Counter()
+          kinds=r'(?:Authentication|RateLimit|PermissionDenied|NotFound|BadRequest|UnprocessableEntity|APIConnection|APITimeout|InternalServer|APIStatus|Validation|Value|APIResponseValidation|API|Timeout|Connection|LengthFinishReason|ContentFilterFinishReason)Error'
+          for line in data.splitlines():
+              if re.search(r'ratings unavailable|ai feedback generation failed|change summary.{0,30}(?:failed|unavailable)',line,re.I):
+                  kind=re.search(r'\b'+kinds+r'\b',line)
+                  status=re.search(r'\b(?:status|status_code)=(\d{3})\b',line)
+                  name='RATINGS' if 'ratings unavailable' in line.lower() else 'SUMMARY'
+                  stamp=re.search(r'2026-12-05T(\d{2}:\d{2}):',line)
+                  events[(name,kind.group() if kind else 'unknown',status.group(1) if status else 'unknown',stamp.group(1) if stamp else 'unknown')]+=1
+          print('STREAM_LINES',len(data.splitlines()))
+          for key,count in sorted(events.items()):
+              print('PROVIDER_SIGNAL',*key,count)
+          PY
+          done < "$tmp/replicas"
       - name: Revoke Azure CLI session
         if: always()
         run: az logout || true
